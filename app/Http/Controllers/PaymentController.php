@@ -31,6 +31,20 @@ class PaymentController extends Controller {
         ]);
 
         $booking   = Booking::findOrFail($request->booking_id);
+
+        if ($booking->status !== "pending") {
+            return response()->json(["success" => false, "message" => "This booking is no longer awaiting payment."], 409);
+        }
+        $held = \App\Models\SeatHold::where("booking_id", $booking->id)->where("active", true)
+            ->where(fn ($q) => $q->whereNull("expires_at")->orWhere("expires_at", ">", now()))->count();
+        if ($held < count((array) $booking->seats)) {
+            return response()->json(["success" => false, "message" => "Your seat hold has expired. Please select your seats again."], 409);
+        }
+        // Make sure the hold outlasts the STK prompt
+        \App\Models\SeatHold::where("booking_id", $booking->id)->where("active", true)
+            ->whereNotNull("expires_at")->where("expires_at", "<", now()->addMinutes(5))
+            ->update(["expires_at" => now()->addMinutes(5)]);
+
         $token     = $this->getMpesaToken();
         $env       = env('MPESA_ENV', 'sandbox');
         $shortcode = env('MPESA_SHORTCODE');
@@ -38,7 +52,7 @@ class PaymentController extends Controller {
         $timestamp = now()->format('YmdHis');
         $password  = base64_encode($shortcode . $passkey . $timestamp);
         $phone     = preg_replace('/^0/', '254', preg_replace('/^\+/', '', $request->phone));
-        $amount    = (int) ceil($request->amount);
+        $amount    = (int) ceil($booking->total_kes);
 
         $url = $env === 'production'
             ? 'https://api.safaricom.co.ke/mpesa/stkpush/v1/processrequest'
@@ -77,27 +91,61 @@ class PaymentController extends Controller {
     }
 
     public function mpesaCallback(Request $request) {
-        $data   = $request->all();
-        $result = $data['Body']['stkCallback'] ?? null;
-        if (!$result) return response()->json(['success' => false]);
+        $ack = response()->json(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
 
-        $checkoutId = $result['CheckoutRequestID'];
-        $resultCode = $result['ResultCode'];
-
-        $payment = Payment::where('gateway_reference', $checkoutId)->first();
-        if (!$payment) return response()->json(['success' => false]);
-
-        if ($resultCode === 0) {
-            $items = collect($result['CallbackMetadata']['Item']);
-            $transactionId = $items->firstWhere('Name', 'MpesaReceiptNumber')['Value'] ?? null;
-            $payment->update(['status' => 'completed', 'transaction_id' => $transactionId, 'paid_at' => now(), 'gateway_response' => $data]);
-            $payment->booking->update(['status' => 'confirmed']);
-            $this->sendSmsConfirmation($payment->booking);
-        } else {
-            $payment->update(['status' => 'failed', 'gateway_response' => $data]);
+        // Daraja does not sign callbacks. Once MPESA_CALLBACK_TOKEN is set,
+        // MPESA_CALLBACK_URL must end with ?token=<same value>.
+        $expected = (string) env('MPESA_CALLBACK_TOKEN', '');
+        if ($expected !== '' && ! hash_equals($expected, (string) $request->query('token'))) {
+            Log::warning('M-Pesa callback with bad token', ['ip' => $request->ip()]);
+            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Rejected'], 403);
         }
 
-        return response()->json(['success' => true]);
+        $data   = $request->all();
+        $result = $data['Body']['stkCallback'] ?? null;
+        if (! $result || empty($result['CheckoutRequestID'])) return $ack;
+
+        $confirmed = null;
+
+        try {
+            \Illuminate\Support\Facades\DB::transaction(function () use ($result, $data, &$confirmed) {
+                $payment = Payment::where('gateway_reference', $result['CheckoutRequestID'])->lockForUpdate()->first();
+
+                // Unknown, or already settled by an earlier callback or a status query
+                if (! $payment || $payment->status !== 'pending') return;
+
+                if ((string) $result['ResultCode'] !== '0') {
+                    $payment->update(['status' => 'failed', 'gateway_response' => $data]);
+                    return;
+                }
+
+                $items = collect($result['CallbackMetadata']['Item'] ?? [])->pluck('Value', 'Name');
+                $paid  = (float) ($items['Amount'] ?? 0);
+
+                $payment->update([
+                    'status'           => 'completed',
+                    'transaction_id'   => $items['MpesaReceiptNumber'] ?? null,
+                    'paid_at'          => now(),
+                    'gateway_response' => $data,
+                ]);
+
+                if ($paid < (float) $payment->amount) {
+                    Log::critical('M-Pesa underpayment', ['booking_id' => $payment->booking_id, 'paid' => $paid, 'due' => $payment->amount]);
+                    $payment->booking->update(['status' => 'refund_required']);
+                    return;
+                }
+
+                $this->confirmBooking($payment->booking);
+                $confirmed = $payment->booking;
+            });
+        } catch (\Throwable $e) {
+            Log::error('M-Pesa callback failed', ['error' => $e->getMessage(), 'body' => $data]);
+            return $ack;
+        }
+
+        if ($confirmed) $this->sendSmsConfirmation($confirmed);
+
+        return $ack;
     }
 
     public function mpesaQuery(Request $request) {
@@ -126,7 +174,7 @@ class PaymentController extends Controller {
         // ResultCode 0 means the STK payment completed successfully
         if (isset($data['ResultCode']) && (string) $data['ResultCode'] === '0' && $payment && $payment->status !== 'completed') {
             $payment->update(['status' => 'completed', 'paid_at' => now(), 'gateway_response' => $data]);
-            $payment->booking->update(['status' => 'confirmed']);
+            $this->confirmBooking($payment->booking);
             $this->sendSmsConfirmation($payment->booking);
         }
 
@@ -178,7 +226,7 @@ class PaymentController extends Controller {
 
         if ($intent->status === 'succeeded' && $payment->status !== 'completed') {
             $payment->update(['status' => 'completed', 'transaction_id' => $intent->id, 'paid_at' => now()]);
-            $payment->booking->update(['status' => 'confirmed']);
+            $this->confirmBooking($payment->booking);
             $this->sendSmsConfirmation($payment->booking);
         }
 
@@ -206,7 +254,7 @@ class PaymentController extends Controller {
             $payment = Payment::where('gateway_reference', $intent->id)->first();
             if ($payment) {
                 $payment->update(['status' => 'completed', 'transaction_id' => $intent->id, 'paid_at' => now()]);
-                $payment->booking->update(['status' => 'confirmed']);
+                $this->confirmBooking($payment->booking);
                 $this->sendSmsConfirmation($payment->booking);
             }
         }
@@ -270,7 +318,7 @@ class PaymentController extends Controller {
             $payment = Payment::where('gateway_reference', $request->order_id)->first();
             if ($payment) {
                 $payment->update(['status' => 'completed', 'transaction_id' => $data['id'], 'paid_at' => now(), 'gateway_response' => $data]);
-                $payment->booking->update(['status' => 'confirmed']);
+                $this->confirmBooking($payment->booking);
                 $this->sendSmsConfirmation($payment->booking);
             }
             return response()->json(['success' => true, 'message' => 'Payment completed']);
@@ -288,7 +336,25 @@ class PaymentController extends Controller {
     }
 
     // ─── SMS ──────────────────────────────────────────────────
+    // Marks the booking paid and its seats permanently taken. If the hold had
+    // lapsed and someone else now has the seat, flag it for a refund instead.
+    private function confirmBooking(Booking $booking): void {
+        \Illuminate\Support\Facades\DB::transaction(function () use ($booking) {
+            try {
+                \Illuminate\Support\Facades\DB::transaction(function () use ($booking) {
+                    \App\Models\SeatHold::where('booking_id', $booking->id)
+                        ->update(['active' => true, 'expires_at' => null]);
+                });
+                $booking->update(['status' => 'confirmed']);
+            } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
+                Log::critical('Paid booking lost its seat to another customer', ['booking' => $booking->booking_reference]);
+                $booking->update(['status' => 'refund_required']);
+            }
+        });
+    }
+
     private function sendSmsConfirmation(Booking $booking) {
+        if ($booking->fresh()->status !== 'confirmed') return;
         try {
             $AT  = new AfricasTalking(env('AT_USERNAME'), env('AT_API_KEY'));
             $sms = $AT->sms();

@@ -2,8 +2,11 @@
 namespace App\Http\Controllers;
 
 use App\Models\Booking;
+use App\Models\SeatHold;
 use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class BookingController extends Controller {
@@ -13,12 +16,13 @@ class BookingController extends Controller {
             'from_location'    => 'required|string',
             'to_location'      => 'required|string',
             'trip_type'        => 'required|string',
-            'travel_date'      => 'required|date',
+            'travel_date'      => 'required|date|after_or_equal:today',
             'departure_time'   => 'required|string',
             'arrival_time'     => 'required|string',
             'duration'         => 'required|string',
             'passengers'       => 'required|integer|min:1',
-            'seats'            => 'required|array',
+            'seats'            => 'required|array|min:1',
+            'seats.*'          => 'required|string|max:10|distinct',
             'passenger_name'   => 'required|string',
             'passenger_email'  => 'required|email',
             'passenger_phone'  => 'required|string',
@@ -30,6 +34,11 @@ class BookingController extends Controller {
 
         if ($validator->fails()) {
             return response()->json(['success' => false, 'errors' => $validator->errors()], 422);
+        }
+
+        $seats = array_values(array_map('strval', $request->seats));
+        if (count($seats) !== (int) $request->passengers) {
+            return response()->json(['success' => false, 'message' => 'Number of seats must match number of passengers.'], 422);
         }
 
         // Server-side authoritative pricing
@@ -45,23 +54,85 @@ class BookingController extends Controller {
         $discountAmount = round($baseTotal * $discountPercent / 100, 2);
         $finalTotal = $baseTotal - $discountAmount;
 
-        $booking = Booking::create(array_merge($request->all(), [
-            'user_id'          => optional(\Laravel\Sanctum\PersonalAccessToken::findToken($request->bearerToken() ?? ''))->tokenable_id,
-            'total_kes'        => $finalTotal,
-            'total_paid'       => $finalTotal,
-            'discount_percent' => $discountPercent,
-            'discount_amount'  => $discountAmount,
-            'status'           => 'pending',
-        ]));
+        $tripKey = SeatHold::tripKey($request->from_location, $request->to_location, $request->travel_date, $request->departure_time);
+
+        // Free seats whose unpaid hold has lapsed, so they can be sold right away
+        SeatHold::where('trip_key', $tripKey)
+            ->whereIn('seat_number', $seats)
+            ->where('active', true)
+            ->whereNotNull('expires_at')
+            ->where('expires_at', '<', now())
+            ->update(['active' => null]);
+
+        try {
+            // Booking and seat claims succeed or fail together. The unique index on
+            // seat_holds means only one customer can ever hold a given seat.
+            $booking = DB::transaction(function () use ($request, $seats, $tripKey, $finalTotal, $discountPercent, $discountAmount) {
+                $booking = Booking::create(array_merge($request->all(), [
+                    'seats'            => $seats,
+                    'user_id'          => optional(\Laravel\Sanctum\PersonalAccessToken::findToken($request->bearerToken() ?? ''))->tokenable_id,
+                    'total_kes'        => $finalTotal,
+                    'total_paid'       => $finalTotal,
+                    'discount_percent' => $discountPercent,
+                    'discount_amount'  => $discountAmount,
+                    'status'           => 'pending',
+                ]));
+
+                $expires = now()->addMinutes((int) env('SEAT_HOLD_MINUTES', 10));
+                foreach ($seats as $seat) {
+                    SeatHold::create([
+                        'booking_id'  => $booking->id,
+                        'trip_key'    => $tripKey,
+                        'seat_number' => $seat,
+                        'active'      => true,
+                        'expires_at'  => $expires,
+                    ]);
+                }
+
+                return $booking;
+            });
+        } catch (UniqueConstraintViolationException $e) {
+            $taken = SeatHold::where('trip_key', $tripKey)
+                ->whereIn('seat_number', $seats)
+                ->where('active', true)
+                ->pluck('seat_number');
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Sorry, some of those seats were just taken. Please pick again.',
+                'taken_seats' => $taken,
+            ], 409);
+        }
 
         return response()->json([
             'success' => true,
             'booking' => $booking,
             'discount_percent' => $discountPercent,
             'discount_amount' => $discountAmount,
+            'hold_expires_in_minutes' => (int) env('SEAT_HOLD_MINUTES', 10),
             'message' => 'Booking created successfully'
         ], 201);
     }
+
+    // Seats already taken on one departure, for the seat map
+    public function takenSeats(Request $request) {
+        $request->validate([
+            'from_location'  => 'required|string',
+            'to_location'    => 'required|string',
+            'travel_date'    => 'required|date',
+            'departure_time' => 'required|string',
+        ]);
+
+        $tripKey = SeatHold::tripKey($request->from_location, $request->to_location, $request->travel_date, $request->departure_time);
+
+        $taken = SeatHold::where('trip_key', $tripKey)
+            ->where('active', true)
+            ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()))
+            ->pluck('seat_number');
+
+        return response()->json(['success' => true, 'taken_seats' => $taken]);
+    }
+
     // Loyalty: count confirmed bookings for a phone, return discount eligibility
     public function loyalty(Request $request) {
         $phone = $request->query('phone');
@@ -118,8 +189,6 @@ class BookingController extends Controller {
             ],
         ]);
     }
-
-
 
     public function show($reference) {
         $booking = Booking::with('payment')->where('booking_reference', $reference)->firstOrFail();

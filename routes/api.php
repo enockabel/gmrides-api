@@ -24,6 +24,7 @@ Route::get('/pages', [PageContentController::class, 'index']);
 
 // Bookings
 Route::post('/bookings', [BookingController::class, 'store']);
+Route::get('/bookings/taken-seats', [BookingController::class, 'takenSeats'])->middleware('throttle:60,1');
 Route::get('/bookings/{reference}', [BookingController::class, 'show']);
 Route::get('/bookings', [BookingController::class, 'index']);
 Route::get('/loyalty', [BookingController::class, 'loyalty']);
