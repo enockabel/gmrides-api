@@ -64,6 +64,17 @@ class BookingController extends Controller {
             ->where('expires_at', '<', now())
             ->update(['active' => null]);
 
+        // Customer changed seats mid-checkout: free their own earlier unpaid hold on this trip
+        $ownPending = Booking::where('passenger_phone', $request->passenger_phone)
+            ->where('status', 'pending')
+            ->whereDoesntHave('payment', fn ($q) => $q->where('status', 'completed'))
+            ->pluck('id');
+        SeatHold::where('trip_key', $tripKey)
+            ->whereIn('booking_id', $ownPending)
+            ->where('active', true)
+            ->whereNotNull('expires_at')
+            ->update(['active' => null]);
+
         try {
             // Booking and seat claims succeed or fail together. The unique index on
             // seat_holds means only one customer can ever hold a given seat.
